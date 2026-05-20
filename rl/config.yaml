@@ -1,0 +1,47 @@
+auv:
+  goal_x: 26.47
+  goal_y: -2.53
+  goal_z: -90.0
+  goal_tolerance: 2.0
+  start_x: 16.472302464255094
+  start_y: -2.5313457584464607
+  start_z: -89.81266942015124
+  randomize_start: false
+  randomize_goal: false
+  max_steps: 100
+  step_duration: 0.2
+  sonar_max_range: 15.0
+  max_dist: 100.0
+  max_surge: 0.5
+  max_yaw: 0.5
+  max_heave: 0.2
+  collision_dist: 1.0
+  gz_world: oceans_waves
+  gz_model: bluerov2_heavy
+  use_set_pose: true
+reward:
+  goal_reward: 100.0
+  step_penalty: -0.1
+  collision_penalty: -50.0
+  timeout_penalty: -10.0
+  use_distance_shaping: true
+  distance_scale: 2.0
+training:
+  total_timesteps: 2000
+  log_interval: 1
+  save_interval: 500
+  checkpoint_dir: checkpoints
+  tensorboard_dir: runs/auv_ppo
+  learning_rate: 0.0003
+  n_steps: 256
+  batch_size: 64
+  n_epochs: 10
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.2
+evaluation:
+  episodes: 50
+  render: false
+  plot_results: true
+  plot_dir: plots
+  model_path: checkpoints/auv_ppo_final.zip

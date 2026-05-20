@@ -1,0 +1,74 @@
+# =============================================================================
+# config.yaml — Hyperparameter und Umgebungseinstellungen für BlueROV2 AUV
+# Änderungen hier wirken sich sofort auf train.py und evaluate.py aus.
+# =============================================================================
+
+# ── AUV-Umgebung (Gazebo / ROS2) ──────────────────────────────────────────────
+auv:
+  # Zielposition in der Gazebo-Welt (Meter)
+  goal_x:          20.0
+  goal_y:           0.0
+  goal_z:         -90.0         # Betriebstiefe
+  goal_tolerance:   2.0         # m — Episode erfolgreich wenn dist_xy < tol
+
+  # Startposition des AUV
+  start_x:          0.0
+  start_y:          0.0
+  start_z:        -90.0
+  randomize_start: false        # true = Startpunkt ±5 m zufällig variieren
+  randomize_goal:  false        # true = Ziel zufällig ±50 m wählen
+
+  # Episodenlänge
+  max_steps:       300          # Maximale Schritte pro Episode
+  step_duration:   0.5          # s — Simulationszeit pro Aktion
+
+  # Sonar und Observation
+  sonar_max_range: 15.0         # m — Normierungsmaßstab für Sonar-Bins
+  max_dist:       100.0         # m — Normierungsmaßstab für Position/Distanz
+
+  # Aktionsgrenzen (skaliert von [-1,+1] auf diese Werte)
+  max_surge:  0.5               # m/s
+  max_yaw:    0.5               # rad/s
+  max_heave:  0.2               # m/s
+
+  # Kollisionserkennung
+  collision_dist:  0.5          # m — Sonar-Mindestabstand für Kollision
+
+  # Gazebo-Konfiguration
+  gz_world:   "oceans_waves"
+  gz_model:   "bluerov2_heavy"
+  use_set_pose: true            # false = kein Teleport (für Debugging)
+
+# ── Belohnungsfunktion ────────────────────────────────────────────────────────
+reward:
+  goal_reward:          100.0   # Ziel erreicht
+  step_penalty:          -0.1   # Zeitstrafe pro Schritt
+  collision_penalty:    -50.0   # Sonar-Kollision (kritisch)
+  timeout_penalty:      -10.0   # Timeout ohne Zielerreichung
+  use_distance_shaping:  true   # Dense-Reward aktivieren (empfohlen)
+  distance_scale:         2.0   # 1 m Annäherung → +2.0 Reward
+
+# ── Training (PPO über Stable-Baselines3) ─────────────────────────────────────
+training:
+  total_timesteps: 200000       # Gesamtanzahl Umgebungsschritte
+  log_interval:    10           # Konsolenausgabe alle N Rollouts
+  save_interval:   10000        # Checkpoint alle N Schritte
+  checkpoint_dir:  "checkpoints"
+  tensorboard_dir: "runs/auv_ppo"
+
+  # PPO-Hyperparameter
+  learning_rate:   0.0003       # Adam-Lernrate
+  n_steps:         2048         # Schritte pro Policy-Update (pro Rollout)
+  batch_size:      64           # Mini-Batch-Größe
+  n_epochs:        10           # PPO-Update-Epochen pro Rollout
+  gamma:           0.99         # Diskontierungsfaktor γ
+  gae_lambda:      0.95         # GAE λ (Bias-Varianz-Tradeoff)
+  clip_range:      0.2          # PPO ε-Clipping
+
+# ── Evaluierung ───────────────────────────────────────────────────────────────
+evaluation:
+  episodes:     50              # Anzahl Evaluierungsepisoden (greedy)
+  render:       false           # ASCII-Ausgabe (nicht verwendet bei AUV)
+  plot_results: true            # Plots erzeugen und speichern
+  plot_dir:     "plots"
+  model_path:   "checkpoints/auv_ppo_final.zip"

@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""
+frontier_coordinator.py
+
+Selects exploration goals from an OccupancyGrid.
+
+Main safety logic:
+- detects frontiers between free and unknown cells
+- rejects frontier goals that are too close to occupied cells
+- rejects goals that are not in the same connected free-space component as the robot
+- holds a valid goal instead of jumping across the whole map every update
+"""
+
+import math
+from collections import deque
+
+import numpy as np
+
+import rclpy
+from rclpy.node import Node
+
+from nav_msgs.msg import OccupancyGrid, Odometry
+from geometry_msgs.msg import PointStamped
+from visualization_msgs.msg import Marker, MarkerArray
+
+
+class FrontierCoordinator(Node):
+    def __init__(self):
+        super().__init__("frontier_coordinator")
+
+        self.declare_parameter("map_topic",    "/map")
+        self.declare_parameter("pose_topic",   "/model/bluerov2_heavy/odometry")
+        self.declare_parameter("goal_topic",   "/selected_frontier_goal")
+        self.declare_parameter("marker_topic", "/frontier_markers")
+
+        self.declare_parameter("target_z",          -90.0)
+        self.declare_parameter("update_rate_hz",     0.5)
+
+        self.declare_parameter("min_frontier_size",  3)
+        self.declare_parameter("occupied_threshold", 50)
+        self.declare_parameter("free_threshold",     10)
+
+        self.declare_parameter("max_frontier_dist",  50.0)
+        self.declare_parameter("min_frontier_dist",   2.5)
+
+        # Safety margin around occupied cells.
+        # With 0.5 m map resolution, 5 cells = 2.5 m.
+        self.declare_parameter("obstacle_clearance_cells", 5)
+
+        # Robot safety area for component test.
+        self.declare_parameter("robot_radius_cells",  3)
+
+        # Only select goals in the same connected free-space area as the robot.
+        self.declare_parameter("reachable_only", True)
+
+        # Keep current goal for a while to avoid jumping all over the map.
+        self.declare_parameter("hold_current_goal", True)
+        self.declare_parameter("goal_hold_timeout", 30.0)
+        self.declare_parameter("goal_reached_radius", 1.5)
+        self.declare_parameter("goal_switch_min_improvement", 6.0)
+
+        p = self.get_parameter
+        self.map_topic    = p("map_topic").value
+        self.pose_topic   = p("pose_topic").value
+        self.goal_topic   = p("goal_topic").value
+        self.marker_topic = p("marker_topic").value
+
+        self.target_z     = float(p("target_z").value)
+        self.rate_hz      = float(p("update_rate_hz").value)
+
+        self.min_fron_sz  = int(p("min_frontier_size").value)
+        self.occ_th       = int(p("occupied_threshold").value)
+        self.free_th      = int(p("free_threshold").value)
+
+        self.max_dist     = float(p("max_frontier_dist").value)
+        self.min_dist     = float(p("min_frontier_dist").value)
+
+        self.clearance_cells = int(p("obstacle_clearance_cells").value)
+        self.robot_radius_cells = int(p("robot_radius_cells").value)
+        self.reachable_only = bool(p("reachable_only").value)
+
+        self.hold_current_goal = bool(p("hold_current_goal").value)
+        self.goal_hold_timeout = float(p("goal_hold_timeout").value)
+        self.goal_reached_radius = float(p("goal_reached_radius").value)
+        self.goal_switch_min_improvement = float(p("goal_switch_min_improvement").value)
+
+        self.map_msg = None
+        self.grid = None
+        self.pose = None
+
+        self.current_goal = None
+        self.current_goal_stamp = None
+
+        self.goal_pub   = self.create_publisher(PointStamped,  self.goal_topic,   1)
+        self.marker_pub = self.create_publisher(MarkerArray,   self.marker_topic, 1)
+
+        self.create_subscription(OccupancyGrid, self.map_topic,  self.map_cb,  1)
+        self.create_subscription(Odometry,      self.pose_topic, self.pose_cb, 10)
+
+        self.create_timer(1.0 / max(self.rate_hz, 0.1), self.update)
+
+        self.get_logger().info("FrontierCoordinator (ROS2) started")
+        self.get_logger().info(f"  map:    {self.map_topic}")
+        self.get_logger().info(f"  pose:   {self.pose_topic}")
+        self.get_logger().info(f"  goal:   {self.goal_topic}")
+        self.get_logger().info(f"  target_z={self.target_z}m")
+        self.get_logger().info(
+            f"  reachable_only={self.reachable_only}, clearance_cells={self.clearance_cells}, "
+            f"hold_current_goal={self.hold_current_goal}"
+        )
+
+    def map_cb(self, msg):
+        self.map_msg = msg
+        if msg.info.width == 0 or msg.info.height == 0:
+            self.grid = None
+            return
+        self.grid = np.array(msg.data, dtype=np.int16).reshape(
+            (msg.info.height, msg.info.width)
+        )
+
+    def pose_cb(self, msg):
+        self.pose = msg.pose.pose
+
+    def update(self):
+        if self.map_msg is None or self.grid is None:
+            self.get_logger().info("Waiting for map…", throttle_duration_sec=2.0)
+            return
+        if self.pose is None:
+            self.get_logger().info("Waiting for pose…", throttle_duration_sec=2.0)
+            return
+
+        frontiers = self._find_frontiers()
+        if not frontiers:
+            self.get_logger().info("No valid reachable frontiers found", throttle_duration_sec=2.0)
+            self._publish_markers([], None)
+            return
+
+        best = self._select_best(frontiers)
+        if best is None:
+            self.get_logger().info("No frontier passed distance/score filters", throttle_duration_sec=2.0)
+            self._publish_markers(frontiers, None)
+            return
+
+        selected = best
+
+        if self.hold_current_goal and self.current_goal is not None:
+            held = self._maybe_keep_current_goal(frontiers, best)
+            if held is not None:
+                selected = held
+
+        self.current_goal = selected
+        self.current_goal_stamp = self.get_clock().now()
+
+        wx, wy, sz, score = selected
+
+        goal = PointStamped()
+        goal.header.stamp    = self.get_clock().now().to_msg()
+        goal.header.frame_id = self.map_msg.header.frame_id
+        goal.point.x = wx
+        goal.point.y = wy
+        goal.point.z = self.target_z
+        self.goal_pub.publish(goal)
+
+        self._publish_markers(frontiers, selected)
+
+        self.get_logger().info(
+            f"Frontier goal: ({wx:.2f},{wy:.2f})  "
+            f"n_frontiers={len(frontiers)} score={score:.2f}",
+            throttle_duration_sec=1.0
+        )
+
+    def _find_frontiers(self):
+        grid = self.grid
+        h, w = grid.shape
+
+        free = (grid >= 0) & (grid <= self.free_th)
+        unknown = grid < 0
+        occupied = grid >= self.occ_th
+
+        # Inflate occupied cells. Frontier candidates inside this mask are rejected.
+        blocked = self._inflate_mask(occupied, self.clearance_cells)
+
+        # For reachable-only planning, flood-fill free cells from the robot cell.
+        reachable = None
+        if self.reachable_only:
+            reachable = self._reachable_free_mask(free, blocked)
+            if reachable is None:
+                self.get_logger().warn("Robot is not in known free space", throttle_duration_sec=2.0)
+                return []
+
+        # Frontier means free cell touching unknown cell.
+        frontier_mask = np.zeros((h, w), dtype=bool)
+        for dy, dx in [(-1,0), (1,0), (0,-1), (0,1), (-1,-1), (-1,1), (1,-1), (1,1)]:
+            shifted_unknown = np.zeros((h, w), dtype=bool)
+
+            y0_src = max(0, -dy)
+            y1_src = min(h, h - dy)
+            x0_src = max(0, -dx)
+            x1_src = min(w, w - dx)
+
+            y0_dst = max(0, dy)
+            y1_dst = min(h, h + dy)
+            x0_dst = max(0, dx)
+            x1_dst = min(w, w + dx)
+
+            shifted_unknown[y0_dst:y1_dst, x0_dst:x1_dst] = unknown[y0_src:y1_src, x0_src:x1_src]
+            frontier_mask |= free & shifted_unknown
+
+        # Safety filters.
+        frontier_mask &= ~blocked
+
+        if reachable is not None:
+            frontier_mask &= reachable
+
+        clusters = self._cluster_frontiers(frontier_mask)
+        frontiers = []
+
+        for cluster in clusters:
+            if len(cluster) < self.min_fron_sz:
+                continue
+
+            # Use centroid of cluster.
+            xs = [c[0] for c in cluster]
+            ys = [c[1] for c in cluster]
+            gx = int(round(float(np.mean(xs))))
+            gy = int(round(float(np.mean(ys))))
+
+            # If centroid lands in a blocked/non-frontier cell, use nearest cluster cell.
+            if not self._in_bounds(gx, gy, w, h) or blocked[gy, gx] or not free[gy, gx]:
+                gx, gy = self._nearest_safe_cluster_cell(cluster, free, blocked)
+
+            wx, wy = self._g2w(gx, gy)
+            frontiers.append((wx, wy, len(cluster), 0.0))
+
+        return frontiers
+
+    def _select_best(self, frontiers):
+        if self.pose is None:
+            return None
+
+        rx = self.pose.position.x
+        ry = self.pose.position.y
+
+        best = None
+        best_score = -1e18
+
+        for wx, wy, sz, _ in frontiers:
+            dist = math.hypot(wx - rx, wy - ry)
+            if dist < self.min_dist or dist > self.max_dist:
+                continue
+
+            # Prefer larger frontiers, but keep them local.
+            # This prevents jumping across the entire map.
+            score = 2.0 * math.sqrt(float(sz)) - 0.35 * dist
+
+            candidate = (wx, wy, sz, score)
+            if score > best_score:
+                best_score = score
+                best = candidate
+
+        return best
+
+    def _maybe_keep_current_goal(self, frontiers, best):
+        if self.current_goal is None or self.current_goal_stamp is None:
+            return None
+
+        now = self.get_clock().now()
+        age = (now - self.current_goal_stamp).nanoseconds * 1e-9
+        if age > self.goal_hold_timeout:
+            return None
+
+        rx = self.pose.position.x
+        ry = self.pose.position.y
+        cx, cy, csz, cscore = self.current_goal
+        dist_to_current = math.hypot(cx - rx, cy - ry)
+
+        if dist_to_current <= self.goal_reached_radius:
+            return None
+
+        # Check whether the old goal is still close to one of the currently valid frontiers.
+        still_valid = False
+        nearest = None
+        nearest_d = 1e18
+
+        for f in frontiers:
+            fx, fy, fsz, fscore = f
+            d = math.hypot(fx - cx, fy - cy)
+            if d < nearest_d:
+                nearest_d = d
+                nearest = f
+            if d <= 2.0:
+                still_valid = True
+
+        if not still_valid:
+            return None
+
+        # Do not switch unless new goal is clearly better.
+        if best is not None:
+            improvement = best[3] - cscore
+            if improvement > self.goal_switch_min_improvement:
+                return None
+
+        if nearest is not None:
+            # Keep the updated nearby frontier position, not stale exact coordinates.
+            nx, ny, nsz, nscore = nearest
+            return (nx, ny, nsz, cscore)
+
+        return self.current_goal
+
+    def _reachable_free_mask(self, free, blocked):
+        h, w = free.shape
+        rx = self.pose.position.x
+        ry = self.pose.position.y
+
+        start = self._w2g(rx, ry)
+        if not self._in_bounds(start[0], start[1], w, h):
+            return None
+
+        sx, sy = start
+
+        # If the robot cell is not usable, search nearby free cell.
+        if blocked[sy, sx] or not free[sy, sx]:
+            found = self._nearest_free_cell(sx, sy, free, blocked, max_radius=12)
+            if found is None:
+                return None
+            sx, sy = found
+
+        reachable = np.zeros((h, w), dtype=bool)
+        q = deque()
+        q.append((sx, sy))
+        reachable[sy, sx] = True
+
+        while q:
+            x, y = q.popleft()
+            for dx, dy in [(-1,0), (1,0), (0,-1), (0,1), (-1,-1), (-1,1), (1,-1), (1,1)]:
+                nx = x + dx
+                ny = y + dy
+                if not self._in_bounds(nx, ny, w, h):
+                    continue
+                if reachable[ny, nx]:
+                    continue
+                if blocked[ny, nx]:
+                    continue
+                if not free[ny, nx]:
+                    continue
+                reachable[ny, nx] = True
+                q.append((nx, ny))
+
+        return reachable
+
+    def _nearest_free_cell(self, sx, sy, free, blocked, max_radius=10):
+        h, w = free.shape
+        for r in range(1, max_radius + 1):
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    if max(abs(dx), abs(dy)) != r:
+                        continue
+                    nx = sx + dx
+                    ny = sy + dy
+                    if not self._in_bounds(nx, ny, w, h):
+                        continue
+                    if free[ny, nx] and not blocked[ny, nx]:
+                        return nx, ny
+        return None
+
+    def _inflate_mask(self, mask, radius):
+        radius = int(radius)
+        if radius <= 0:
+            return np.copy(mask)
+
+        h, w = mask.shape
+        inflated = np.copy(mask)
+
+        ys, xs = np.where(mask)
+        for y, x in zip(ys, xs):
+            for dy in range(-radius, radius + 1):
+                for dx in range(-radius, radius + 1):
+                    if dx * dx + dy * dy > radius * radius:
+                        continue
+                    nx = x + dx
+                    ny = y + dy
+                    if 0 <= nx < w and 0 <= ny < h:
+                        inflated[ny, nx] = True
+
+        return inflated
+
+    def _cluster_frontiers(self, frontier_mask):
+        h, w = frontier_mask.shape
+        visited = np.zeros((h, w), dtype=bool)
+        clusters = []
+
+        for sy in range(h):
+            for sx in range(w):
+                if not frontier_mask[sy, sx] or visited[sy, sx]:
+                    continue
+
+                q = deque()
+                q.append((sx, sy))
+                visited[sy, sx] = True
+                cluster = []
+
+                while q:
+                    x, y = q.popleft()
+                    cluster.append((x, y))
+
+                    for dx, dy in [(-1,0), (1,0), (0,-1), (0,1), (-1,-1), (-1,1), (1,-1), (1,1)]:
+                        nx = x + dx
+                        ny = y + dy
+                        if not self._in_bounds(nx, ny, w, h):
+                            continue
+                        if visited[ny, nx]:
+                            continue
+                        if not frontier_mask[ny, nx]:
+                            continue
+                        visited[ny, nx] = True
+                        q.append((nx, ny))
+
+                clusters.append(cluster)
+
+        return clusters
+
+    def _nearest_safe_cluster_cell(self, cluster, free, blocked):
+        best = cluster[0]
+        best_score = -1e18
+
+        for gx, gy in cluster:
+            if not self._in_bounds(gx, gy, free.shape[1], free.shape[0]):
+                continue
+            if not free[gy, gx] or blocked[gy, gx]:
+                continue
+
+            # Prefer cells close to cluster center, but safe.
+            score = 0.0
+            if score > best_score:
+                best_score = score
+                best = (gx, gy)
+
+        return best
+
+    def _publish_markers(self, frontiers, best):
+        arr = MarkerArray()
+
+        # Delete previous markers.
+        delete = Marker()
+        delete.header.stamp = self.get_clock().now().to_msg()
+        delete.header.frame_id = self.map_msg.header.frame_id
+        delete.ns = "frontiers"
+        delete.id = 0
+        delete.action = Marker.DELETEALL
+        arr.markers.append(delete)
+
+        for i, (wx, wy, sz, score) in enumerate(frontiers[:200]):
+            m = Marker()
+            m.header.stamp = self.get_clock().now().to_msg()
+            m.header.frame_id = self.map_msg.header.frame_id
+            m.ns = "frontiers"
+            m.id = i + 1
+            m.type = Marker.SPHERE
+            m.action = Marker.ADD
+            m.pose.position.x = wx
+            m.pose.position.y = wy
+            m.pose.position.z = 1.0
+            m.pose.orientation.w = 1.0
+            m.scale.x = 0.45
+            m.scale.y = 0.45
+            m.scale.z = 0.45
+
+            if best is not None and math.hypot(wx - best[0], wy - best[1]) < 0.75:
+                m.color.r = 0.0
+                m.color.g = 0.2
+                m.color.b = 1.0
+                m.color.a = 1.0
+                m.scale.x = 1.0
+                m.scale.y = 1.0
+                m.scale.z = 1.0
+            else:
+                m.color.r = 1.0
+                m.color.g = 0.45
+                m.color.b = 0.0
+                m.color.a = 1.0
+
+            arr.markers.append(m)
+
+        self.marker_pub.publish(arr)
+
+    def _w2g(self, wx, wy):
+        res = self.map_msg.info.resolution
+        ox = self.map_msg.info.origin.position.x
+        oy = self.map_msg.info.origin.position.y
+        return int((wx - ox) / res), int((wy - oy) / res)
+
+    def _g2w(self, gx, gy):
+        res = self.map_msg.info.resolution
+        ox = self.map_msg.info.origin.position.x
+        oy = self.map_msg.info.origin.position.y
+        return ox + (gx + 0.5) * res, oy + (gy + 0.5) * res
+
+    def _in_bounds(self, gx, gy, w, h):
+        return 0 <= gx < w and 0 <= gy < h
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = FrontierCoordinator()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

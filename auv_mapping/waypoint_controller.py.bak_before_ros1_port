@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+import math
+import numpy as np
+
+import rclpy
+from rclpy.node import Node
+
+from geometry_msgs.msg import PointStamped, Twist
+from nav_msgs.msg import Odometry, OccupancyGrid
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def yaw_from_quat(q):
+    siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+    cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+def wrap(a):
+    while a > math.pi:
+        a -= 2.0 * math.pi
+    while a < -math.pi:
+        a += 2.0 * math.pi
+    return a
+
+
+class WaypointController(Node):
+    def __init__(self):
+        super().__init__("waypoint_controller")
+
+        self.declare_parameter("pose_topic", "/model/bluerov2_heavy/odometry")
+        self.declare_parameter("goal_topic", "/next_waypoint")
+        self.declare_parameter("cmd_vel_topic", "/model/bluerov2_heavy/cmd_vel")
+        self.declare_parameter("map_topic", "/map")
+
+        self.declare_parameter("default_target_depth", -90.0)
+        self.declare_parameter("goal_tolerance", 1.0)
+        self.declare_parameter("depth_tolerance", 1.0)
+
+        self.declare_parameter("max_forward_speed", 0.45)
+        self.declare_parameter("min_forward_speed", 0.10)
+        self.declare_parameter("forward_kp", 0.25)
+        self.declare_parameter("slowdown_distance", 2.5)
+
+        self.declare_parameter("max_yaw_rate", 0.55)
+        self.declare_parameter("yaw_kp", 1.2)
+        self.declare_parameter("max_yaw_error_for_forward_motion", 2.6)
+
+        self.declare_parameter("goal_timeout", 30.0)
+        self.declare_parameter("scan_dwell_sec", 8.0)
+        self.declare_parameter("scan_yaw_rate", 0.25)
+
+        self.declare_parameter("enable_local_obstacle_check", True)
+        self.declare_parameter("treat_unknown_as_obstacle", False)
+        self.declare_parameter("occupied_threshold", 50)
+        self.declare_parameter("lookahead_distance", 3.0)
+        self.declare_parameter("corridor_half_width", 1.0)
+        self.declare_parameter("obstacle_cell_trigger_count", 8)
+
+        self.declare_parameter("recovery_reverse_speed", -0.12)
+        self.declare_parameter("recovery_yaw_rate", 0.35)
+        self.declare_parameter("recovery_duration", 2.0)
+
+        p = self.get_parameter
+
+        self.pose_topic = p("pose_topic").value
+        self.goal_topic = p("goal_topic").value
+        self.cmd_vel_topic = p("cmd_vel_topic").value
+        self.map_topic = p("map_topic").value
+
+        self.target_depth = float(p("default_target_depth").value)
+        self.goal_tol = float(p("goal_tolerance").value)
+        self.depth_tol = float(p("depth_tolerance").value)
+
+        self.max_fwd = float(p("max_forward_speed").value)
+        self.min_fwd = float(p("min_forward_speed").value)
+        self.forward_kp = float(p("forward_kp").value)
+        self.slowdown_distance = float(p("slowdown_distance").value)
+
+        self.max_yaw = float(p("max_yaw_rate").value)
+        self.yaw_kp = float(p("yaw_kp").value)
+        self.max_yaw_err_fwd = float(p("max_yaw_error_for_forward_motion").value)
+
+        self.goal_timeout = float(p("goal_timeout").value)
+        self.scan_dwell_sec = float(p("scan_dwell_sec").value)
+        self.scan_yaw_rate = float(p("scan_yaw_rate").value)
+
+        self.obstacle_check = bool(p("enable_local_obstacle_check").value)
+        self.treat_unknown = bool(p("treat_unknown_as_obstacle").value)
+        self.occ_th = int(p("occupied_threshold").value)
+        self.lookahead = float(p("lookahead_distance").value)
+        self.corridor_half_width = float(p("corridor_half_width").value)
+        self.obs_trigger = int(p("obstacle_cell_trigger_count").value)
+
+        self.rec_reverse = float(p("recovery_reverse_speed").value)
+        self.rec_yaw = float(p("recovery_yaw_rate").value)
+        self.rec_duration = float(p("recovery_duration").value)
+
+        self.current_pose = None
+        self.current_goal = None
+        self.last_goal_time = None
+        self.last_reached_goal_xy = None
+
+        self.map_msg = None
+        self.map_grid = None
+
+        self.scan_until = None
+        self.recovery_until = None
+
+        self.cmd_pub = self.create_publisher(Twist, self.cmd_vel_topic, 10)
+
+        self.create_subscription(Odometry, self.pose_topic, self.pose_cb, 10)
+        self.create_subscription(PointStamped, self.goal_topic, self.goal_cb, 10)
+        self.create_subscription(OccupancyGrid, self.map_topic, self.map_cb, 1)
+
+        self.create_timer(0.1, self.update)
+        self.log_timer = self.create_timer(1.0, self.log_status)
+
+        self.last_cmd = Twist()
+        self.last_dist = None
+        self.last_yaw_err = None
+        self.last_obs = (0, 0)
+        self.last_mode = "INIT"
+
+        self.get_logger().info("WaypointController started")
+        self.get_logger().info(f"  pose:    {self.pose_topic}")
+        self.get_logger().info(f"  goal:    {self.goal_topic}")
+        self.get_logger().info(f"  cmd_vel: {self.cmd_vel_topic}")
+        self.get_logger().info(f"  depth:   {self.target_depth} m")
+        self.get_logger().info(f"  scan dwell after goal: {self.scan_dwell_sec:.1f} s")
+
+    def pose_cb(self, msg):
+        self.current_pose = msg.pose.pose
+
+    def goal_cb(self, msg):
+        gx, gy = msg.point.x, msg.point.y
+
+        # Wenn der gleiche Zielpunkt während der Scan-Dwell-Zeit erneut kommt,
+        # ignorieren wir ihn, damit der Roboter nach Erreichen nicht sofort wieder losfährt.
+        if self.scan_until is not None and self.last_reached_goal_xy is not None:
+            dx = gx - self.last_reached_goal_xy[0]
+            dy = gy - self.last_reached_goal_xy[1]
+            if math.hypot(dx, dy) < self.goal_tol:
+                return
+
+        self.current_goal = msg
+        self.last_goal_time = self.get_clock().now()
+        self.scan_until = None
+
+    def map_cb(self, msg):
+        self.map_msg = msg
+        if msg.info.width > 0 and msg.info.height > 0:
+            self.map_grid = np.array(msg.data, dtype=np.int16).reshape(
+                (msg.info.height, msg.info.width)
+            )
+
+    def update(self):
+        cmd = Twist()
+
+        now = self.get_clock().now()
+
+        if self.current_pose is None:
+            self.last_mode = "WAIT_POSE"
+            self._publish(cmd)
+            return
+
+        if self.scan_until is not None:
+            if now.nanoseconds < self.scan_until.nanoseconds:
+                cmd.angular.z = self.scan_yaw_rate
+                self.last_mode = "SCAN_DWELL"
+                self._publish(cmd)
+                return
+            self.scan_until = None
+
+        if self.recovery_until is not None:
+            if now.nanoseconds < self.recovery_until.nanoseconds:
+                cmd.linear.x = self.rec_reverse
+                cmd.angular.z = self.rec_yaw
+                self.last_mode = "RECOVERY"
+                self._publish(cmd)
+                return
+            self.recovery_until = None
+
+        if self.current_goal is None or self.last_goal_time is None:
+            cmd.angular.z = self.scan_yaw_rate
+            self.last_mode = "NO_GOAL_SCAN"
+            self._publish(cmd)
+            return
+
+        age = (now - self.last_goal_time).nanoseconds * 1e-9
+        if age > self.goal_timeout:
+            cmd.angular.z = self.scan_yaw_rate
+            self.last_mode = "STALE_GOAL_SCAN"
+            self._publish(cmd)
+            return
+
+        rx = self.current_pose.position.x
+        ry = self.current_pose.position.y
+        rz = self.current_pose.position.z
+        yaw = yaw_from_quat(self.current_pose.orientation)
+
+        gx = self.current_goal.point.x
+        gy = self.current_goal.point.y
+        gz = self.current_goal.point.z if abs(self.current_goal.point.z) > 1e-6 else self.target_depth
+
+        dx = gx - rx
+        dy = gy - ry
+        dist = math.hypot(dx, dy)
+        yaw_target = math.atan2(dy, dx)
+        yaw_err = wrap(yaw_target - yaw)
+        depth_err = gz - rz
+
+        self.last_dist = dist
+        self.last_yaw_err = yaw_err
+
+        if dist <= self.goal_tol:
+            self.get_logger().info(f"Goal reached dist={dist:.2f}m", throttle_duration_sec=1.0)
+            self.last_reached_goal_xy = (gx, gy)
+            self.scan_until = now + rclpy.duration.Duration(seconds=self.scan_dwell_sec)
+            self.last_mode = "GOAL_REACHED"
+            self._publish(cmd)
+            return
+
+        obs, obs_n, checked = self._check_obstacle(rx, ry, yaw)
+        self.last_obs = (obs_n, checked)
+
+        if obs:
+            self.get_logger().warn(
+                f"Recovery: obstacle: {obs_n}/{checked} cells",
+                throttle_duration_sec=1.0
+            )
+            self.recovery_until = now + rclpy.duration.Duration(seconds=self.rec_duration)
+            cmd.linear.x = self.rec_reverse
+            cmd.angular.z = self.rec_yaw
+            self.last_mode = "RECOVERY_START"
+            self._publish(cmd)
+            return
+
+        cmd.angular.z = clamp(self.yaw_kp * yaw_err, -self.max_yaw, self.max_yaw)
+
+        # Nicht komplett blockieren bei großem Yaw-Fehler.
+        # Sonst bleibt er bei 170-180° zu lange nur drehend stehen.
+        if dist < self.slowdown_distance:
+            fwd = self.forward_kp * dist
+        else:
+            fwd = self.max_fwd
+
+        if abs(yaw_err) > self.max_yaw_err_fwd:
+            fwd *= 0.35
+
+        cmd.linear.x = clamp(fwd, self.min_fwd, self.max_fwd)
+
+        self.last_mode = "TRACK"
+        self._publish(cmd)
+
+    def _check_obstacle(self, rx, ry, yaw):
+        if not self.obstacle_check or self.map_msg is None or self.map_grid is None:
+            return False, 0, 0
+
+        res = self.map_msg.info.resolution
+        ox = self.map_msg.info.origin.position.x
+        oy = self.map_msg.info.origin.position.y
+        h, w = self.map_grid.shape
+
+        step = max(res, 0.25)
+        fwd_steps = int(self.lookahead / step)
+        lat_steps = max(1, int(self.corridor_half_width / step))
+
+        cos_y = math.cos(yaw)
+        sin_y = math.sin(yaw)
+
+        occ = 0
+        checked = 0
+
+        for i in range(1, fwd_steps + 1):
+            fwd = i * step
+            for j in range(-lat_steps, lat_steps + 1):
+                lat = j * step
+
+                wx = rx + fwd * cos_y - lat * sin_y
+                wy = ry + fwd * sin_y + lat * cos_y
+
+                gx = int((wx - ox) / res)
+                gy = int((wy - oy) / res)
+
+                if gx < 0 or gy < 0 or gx >= w or gy >= h:
+                    continue
+
+                val = self.map_grid[gy, gx]
+                checked += 1
+
+                if val >= self.occ_th:
+                    occ += 1
+                elif self.treat_unknown and val < 0:
+                    occ += 1
+
+        return occ >= self.obs_trigger, occ, checked
+
+    def _publish(self, cmd):
+        self.last_cmd = cmd
+        self.cmd_pub.publish(cmd)
+
+    def log_status(self):
+        if self.current_pose is None:
+            self.get_logger().info("Waiting for pose…")
+            return
+
+        dist_txt = "none" if self.last_dist is None else f"{self.last_dist:.2f}m"
+        yaw_txt = "none" if self.last_yaw_err is None else f"{math.degrees(self.last_yaw_err):.1f}°"
+        obs_n, checked = self.last_obs
+
+        self.get_logger().info(
+            f"mode={self.last_mode} dist={dist_txt} yaw_err={yaw_txt} "
+            f"fwd={self.last_cmd.linear.x:.2f} yaw_cmd={self.last_cmd.angular.z:.2f} "
+            f"obs={obs_n}/{checked}"
+        )
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = WaypointController()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            node.cmd_pub.publish(Twist())
+        except Exception:
+            pass
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
